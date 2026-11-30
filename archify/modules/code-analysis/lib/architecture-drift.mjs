@@ -7,7 +7,8 @@ import { skippedDriftDirectory } from './drift-capture.mjs';
 export const DRIFT_EVIDENCE_LIMIT = 8;
 const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const pair = (a, b) => JSON.stringify([a, b]);
-const staticImport = imp => ['static', 'export', 'require'].includes(imp.kind) && !imp.typeOnly && !imp.lazy && !imp.conditional;
+// A PEP 810 lazy statement is a declared module-level dependency even when deferred.
+const staticImport = imp => ['static', 'export', 'require'].includes(imp.kind) && !imp.typeOnly && (!imp.lazy || imp.lazyStatement) && !imp.conditional;
 export const driftDigest = value => createHash('sha256').update(value).digest('hex');
 
 // The TS snapshot host tracks both bytes read and observed missing config files.

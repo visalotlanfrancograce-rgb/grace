@@ -177,6 +177,10 @@
             "const": true,
             "description": "Import occurs in a deferred body. Its caller may still run during module initialization; this is not a safety guarantee."
           },
+          "lazyStatement": {
+            "const": true,
+            "description": "Python PEP 810 lazy import statement. It declares a module-level dependency; lazy is also set when no later module-scope read can load it during import."
+          },
           "typeOnly": {
             "const": true,
             "description": "Type-only dependency, excluded from runtime import-cycle analysis."

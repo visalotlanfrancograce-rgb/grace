@@ -17,14 +17,14 @@ import { runPythonFixture as python } from './helpers.mjs';
 
 const config = JSON.parse(fs.readFileSync(new URL('../config/defaults.json', import.meta.url)));
 
-function analyze(t, files, language = 'py', options = {}) {
+function analyze(t, files, language = 'py', options = {}, pythonConfig) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bauify-semantics-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   for (const [name, content] of Object.entries(files)) {
     const file = path.join(root, name);
     fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, content);
   }
-  const { facts } = extractFacts(root, { language, config });
+  const { facts } = extractFacts(root, { language, config: pythonConfig ? { ...config, python: pythonConfig } : config });
   const graph = buildModuleGraph(facts, options);
   const findings = evaluate(graph, {}, facts);
   for (const [name, doc] of [['raw-facts', facts], ['module-graph', graph], ['findings', findings]]) assert.deepEqual(schemaErrors(name, doc), []);
@@ -215,6 +215,41 @@ test('Python match evaluates its subject before conditionally loading case guard
     ['subject.py', false], ['guard.py', true], ['b.py', true],
   ]);
   assert.deepEqual(cycles.map(cycle => [cycle.severity, cycle.evidence.kind]), [['warning', 'deferred']]);
+});
+
+test('Python 3.15 lazy imports are deferred edges, so cycles through them are not eager', (t) => {
+  const { facts, cycles } = analyze(t, {
+    'a.py': 'lazy import b\n', 'b.py': 'lazy from c import value\n', 'c.py': 'import a\nvalue = 1\n',
+  }, 'py', {}, { targetVersion: '3.15' });
+  assert.equal(facts.parse_errors, undefined);
+  assert.deepEqual(facts.imports.map(edge => [edge.from, edge.to, edge.lazy]), [
+    ['a.py', 'b.py', true], ['b.py', 'c.py', true], ['c.py', 'a.py', undefined],
+  ]);
+  assert.deepEqual(cycles.map(cycle => [cycle.severity, cycle.evidence.kind, cycle.evidence.lazyImports]), [['warning', 'deferred', 2]]);
+});
+
+test('Python 3.15 lazy imports read at module scope load during import, so their cycle stays eager', (t) => {
+  const { facts, cycles } = analyze(t, {
+    'a.py': 'lazy import b\nVALUE = b.VALUE\n', 'b.py': 'import a\nVALUE = 1\n',
+  }, 'py', {}, { targetVersion: '3.15' });
+  assert.deepEqual(facts.imports.map(edge => [edge.from, edge.to, edge.lazy, edge.lazyStatement]), [
+    ['a.py', 'b.py', undefined, true], ['b.py', 'a.py', undefined, undefined],
+  ]);
+  assert.deepEqual(cycles.map(cycle => [cycle.severity, cycle.evidence.kind]), [['error', 'eager']]);
+});
+
+test('Python 3.15 lazy names used only in bodies, annotations, type-only blocks or as attributes stay deferred', (t) => {
+  const { facts } = analyze(t, {
+    'a.py': [
+      'from typing import TYPE_CHECKING', 'lazy import b', 'lazy from c import Item as Thing', 'lazy import d', 'lazy import e',
+      'def use():\n    return b.run()', 'value: Thing = 1', 'if TYPE_CHECKING:\n    alias = d', 'import other\nother.e = 2',
+      'lazy import f', 'f.x', 'lazy import g', '[g for _ in range(1)]', 'class Box:\n    h = 1', 'lazy import h', '',
+    ].join('\n'),
+    'b.py': '', 'c.py': 'Item = 1\n', 'd.py': '', 'e.py': '', 'f.py': '', 'g.py': '', 'h.py': '', 'other.py': '',
+  }, 'py', {}, { targetVersion: '3.15' });
+  assert.equal(facts.parse_errors, undefined);
+  const lazy = Object.fromEntries(facts.imports.filter(edge => edge.from === 'a.py' && edge.lazyStatement).map(edge => [edge.to, Boolean(edge.lazy)]));
+  assert.deepEqual(lazy, { 'b.py': true, 'c.py': true, 'd.py': true, 'e.py': true, 'f.py': false, 'g.py': false, 'h.py': true });
 });
 
 test('Python dynamic and opaque imports inherit function scope; default expressions do not', (t) => {

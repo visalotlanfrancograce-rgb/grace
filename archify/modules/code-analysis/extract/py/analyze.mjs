@@ -13032,7 +13032,7 @@ function validateStringVersion(node, lines, sink) {
 
 // extract/py/syntax.ts
 function parsePython(text, targetVersion = "3.14") {
-  if (!/^3\.(?:[8-9]|1[0-4])$/.test(targetVersion)) throw new Error(`Unsupported target Python version: ${targetVersion}`);
+  if (!/^3\.(?:[8-9]|1[0-5])$/.test(targetVersion)) throw new Error(`Unsupported target Python version: ${targetVersion}`);
   const options = new ParseOptions();
   options.pythonVersion = PythonVersion.create(...targetVersion.split(".").map(Number));
   const sink = new DiagnosticSink();
@@ -13503,6 +13503,18 @@ function collectImports(tree, context, bindings) {
     if (value.kind === "import" && value.imported === "TYPE_CHECKING") checks.set(name, value.at);
   }
   const emit = (node, flags, fields) => found.push({ ...context.point(node.start), ...fields, ...flags });
+  const statements = [];
+  const reads = /* @__PURE__ */ new Map();
+  const recordRead = (node) => {
+    const name = node.d.value, parent = node.parent, p = parent?.d;
+    if (parent && (parent.nodeType === 35 /* MemberAccess */ && p.member === node || parent.nodeType === 1 /* Argument */ && p.name === node || parent.nodeType === 3 /* Assignment */ && p.leftExpr === node)) return;
+    let scope = bindings.nodeScopes.get(node);
+    while (scope && scope !== bindings.module && !scope.events.has(name) && !scope.declarations.has(name)) scope = scope.parent;
+    if (scope !== bindings.module) return;
+    const at = reads.get(name) || [];
+    at.push(node.start);
+    reads.set(name, at);
+  };
   const many = (nodes, flags) => {
     for (const node of nodes) if (node) visit(node, flags);
   };
@@ -13574,8 +13586,16 @@ function collectImports(tree, context, bindings) {
       many([first.d.targetExpr, ...d.forIfNodes.slice(1), d.expr], { ...flags, conditional: true, ...d.isGenerator ? { lazy: true } : {} });
       return;
     }
+    if (node.nodeType === 38 /* Name */ && !flags.lazy && !flags.typeOnly && !bindings.suppressed.has(node)) recordRead(node);
+    const statement = (node.nodeType === 23 /* Import */ || node.nodeType === 25 /* ImportFrom */) && /^lazy\b/.test(context.text.slice(node.start, node.start + 5));
+    const record = (fact, names) => {
+      if (statement) statements.push({ fact, names, end: endOf(node), keywordOnly: !flags.lazy });
+    };
     if (node.nodeType === 23 /* Import */) {
-      for (const item of d.list) emit(node, flags, { kind: "static", level: 0, module: moduleName(item.d.module), names: ["*"] });
+      for (const item of d.list) {
+        emit(node, flags, { kind: "static", level: 0, module: moduleName(item.d.module), names: ["*"] });
+        record(found.at(-1), [nameOf(item.d.alias) || moduleName(item.d.module).split(".")[0]]);
+      }
       return;
     }
     if (node.nodeType === 25 /* ImportFrom */) {
@@ -13585,6 +13605,7 @@ function collectImports(tree, context, bindings) {
         module: moduleName(d.module),
         names: d.isWildcardImport ? ["*"] : d.imports.map((item) => nameOf(item.d.name)).sort()
       });
+      record(found.at(-1), d.imports.map((item) => nameOf(item.d.alias) || nameOf(item.d.name)));
       return;
     }
     if (node.nodeType === 9 /* Call */) {
@@ -13599,6 +13620,10 @@ function collectImports(tree, context, bindings) {
     many(flatChildren(node), flags);
   };
   visit(tree, {});
+  for (const { fact, names, end, keywordOnly } of statements) {
+    fact.lazyStatement = true;
+    if (keywordOnly && !names.some((name) => reads.get(name)?.some((at) => at >= end))) fact.lazy = true;
+  }
   return found.sort((a, b) => a.line - b.line || a.module.localeCompare(b.module));
 }
 function analyzeFile(path, bytes, targetVersion = "3.14", declarationsOnly = false) {

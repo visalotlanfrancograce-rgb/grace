@@ -17,6 +17,18 @@ export function collectImports(tree: Node, context: SourceContext, bindings: Bin
         if (value.kind === 'import' && value.imported === 'TYPE_CHECKING') checks.set(name, value.at);
     }
     const emit = (node: Node, flags: Flags, fields: Omit<ImportFact, 'line' | 'column'>) => found.push({ ...context.point(node.start), ...fields, ...flags });
+    const statements: { fact: ImportFact; names: string[]; end: number; keywordOnly: boolean }[] = [];
+    const reads = new Map<string, number[]>();
+    // Records a module-scope runtime read, which may reify a lazy binding.
+    const recordRead = (node: Node) => {
+        const name = (node.d as any).value as string, parent = node.parent, p = parent?.d as any;
+        if (parent && ((parent.nodeType === K.MemberAccess && p.member === node) || (parent.nodeType === K.Argument && p.name === node)
+            || (parent.nodeType === K.Assignment && p.leftExpr === node))) return;
+        let scope: Bindings['module'] | undefined = bindings.nodeScopes.get(node);
+        while (scope && scope !== bindings.module && !scope.events.has(name) && !scope.declarations.has(name)) scope = scope.parent;
+        if (scope !== bindings.module) return;
+        const at = reads.get(name) || []; at.push(node.start); reads.set(name, at);
+    };
     const many = (nodes: (Node | undefined)[], flags: Flags) => { for (const node of nodes) if (node) visit(node, flags); };
     const visit = (node: Node, flags: Flags): void => {
         const d = node.d as any;
@@ -62,12 +74,23 @@ export function collectImports(tree: Node, context: SourceContext, bindings: Bin
             const first = d.forIfNodes[0]; visit(first.d.iterableExpr, flags);
             many([first.d.targetExpr, ...d.forIfNodes.slice(1), d.expr], { ...flags, conditional: true, ...(d.isGenerator ? { lazy: true } : {}) }); return;
         }
+        if (node.nodeType === K.Name && !flags.lazy && !flags.typeOnly && !bindings.suppressed.has(node)) recordRead(node);
+        // A PEP 810 `lazy` statement's range starts at its soft keyword. Its
+        // module loads when a bound name is first used; deferral is decided
+        // after the walk from the module-scope reads that follow it.
+        const statement = (node.nodeType === K.Import || node.nodeType === K.ImportFrom) && /^lazy\b/.test(context.text.slice(node.start, node.start + 5));
+        const record = (fact: ImportFact, names: string[]) => { if (statement) statements.push({ fact, names, end: endOf(node), keywordOnly: !flags.lazy }); };
         if (node.nodeType === K.Import) {
-            for (const item of d.list) emit(node, flags, { kind: 'static', level: 0, module: moduleName(item.d.module), names: ['*'] }); return;
+            for (const item of d.list) {
+                emit(node, flags, { kind: 'static', level: 0, module: moduleName(item.d.module), names: ['*'] });
+                record(found.at(-1)!, [nameOf(item.d.alias) || moduleName(item.d.module).split('.')[0]]);
+            }
+            return;
         }
         if (node.nodeType === K.ImportFrom) {
             emit(node, flags, { kind: 'static', level: d.module.d.leadingDots, module: moduleName(d.module),
-                names: d.isWildcardImport ? ['*'] : d.imports.map((item: Node) => nameOf((item.d as any).name)!).sort() }); return;
+                names: d.isWildcardImport ? ['*'] : d.imports.map((item: Node) => nameOf((item.d as any).name)!).sort() });
+            record(found.at(-1)!, d.imports.map((item: Node) => nameOf((item.d as any).alias) || nameOf((item.d as any).name)!)); return;
         }
         if (node.nodeType === K.Call) {
             const scope = bindings.nodeScopes.get(node)!;
@@ -83,6 +106,12 @@ export function collectImports(tree: Node, context: SourceContext, bindings: Bin
         many(flatChildren(node), flags);
     };
     visit(tree, {});
+    // A module-scope read after the statement loads the module during import,
+    // so only lazy statements whose names are not read that way are deferred.
+    for (const { fact, names, end, keywordOnly } of statements) {
+        fact.lazyStatement = true;
+        if (keywordOnly && !names.some(name => reads.get(name)?.some(at => at >= end))) fact.lazy = true;
+    }
     return found.sort((a, b) => a.line - b.line || a.module.localeCompare(b.module));
 }
 

@@ -9,7 +9,7 @@ import { parsePython, children } from './syntax.js';
 
 export interface Point { line: number; column: number }
 export interface SourceRange extends Point { endLine: number; endColumn: number; sha256?: string }
-export interface ImportFact { line: number; column: number; kind: string; level: number; module: string; names: string[]; lazy?: boolean; conditional?: boolean; typeOnly?: boolean; opaque?: boolean }
+export interface ImportFact { line: number; column: number; kind: string; level: number; module: string; names: string[]; lazy?: boolean; lazyStatement?: boolean; conditional?: boolean; typeOnly?: boolean; opaque?: boolean }
 export interface FunctionFact { name: string; qualname: string; line: number; endLine: number; sourceRange: SourceRange; definition: { kind: string; sourceRange: SourceRange }; complexity: number; nesting: number; deepestLine: number }
 export interface CallFact extends SourceRange { resolution: string; reason?: string; target?: { file?: string; name: string; line: number; column: number }; _import?: unknown }
 

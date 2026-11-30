@@ -23,6 +23,22 @@ test('custom groups make an omitted path with a misleading directory inconclusiv
   assert.ok(result.edges[0].reasons.includes('skipped-tree-entries-changed'));
 });
 
+test('a deferred Python lazy statement is a module-level dependency; a function-body import is not', () => {
+  const ir = { components: [{ id: 'api' }, { id: 'billing' }, { id: 'audit' }], connections: [] };
+  const graph = { repository: { root: '.' }, modules: [{ id: 'api', path: 'api' }, { id: 'billing', path: 'billing' }, { id: 'audit', path: 'audit' }],
+    fileModules: { 'api/handlers.py': 'api', 'billing/core.py': 'billing', 'audit/log.py': 'audit' } };
+  const map = { api: ['api'], billing: ['billing'], audit: ['audit'] };
+  const files = [{ path: 'api/handlers.py', sourceText: 'lazy import billing.core\ndef run():\n    import audit.log\n' }];
+  const facts = { repository: { adapter: 'pyright-parser@1.1.414/python-3.15', adapterRevision: 17 }, files, imports: [], unresolved: 0 };
+  const imports = [
+    { kind: 'static', from: 'api/handlers.py', to: 'billing/core.py', resolved: true, line: 1, lazy: true, lazyStatement: true },
+    { kind: 'static', from: 'api/handlers.py', to: 'audit/log.py', resolved: true, line: 3, lazy: true },
+  ];
+  const side = value => ({ facts: value, graph, omitted: new Map(), resolutionInputs: new Map() });
+  const result = compareArchitectureDrift({ base: side(facts), head: side({ ...facts, imports }), ir, map });
+  assert.deepEqual(result.edges.map(({ from, to, state }) => [from, to, state]), [['api', 'billing', 'new-undeclared']]);
+});
+
 test('CLI compares pinned directed pairs; the authored IR and dirty working tree are unchanged', t => {
   const f = driftFixture(t);
   const { p, out, result } = f.analyze();
