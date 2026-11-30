@@ -210,6 +210,34 @@ test('class: an authored width too narrow for the title is reported, not clipped
   assert.match(stderr, /class\/title-text-capacity/);
 });
 
+// A type placed past the canvas edge used to pass silently — the rendered card
+// was clipped or absent and the receipt still read green. The validator names
+// the type and the overflow before any pairwise check. The canvas is automatic,
+// so moving the type inward re-measures it and no shrink is demanded: a class
+// height follows from its members and the schema has no authored height.
+test('class: a type that falls outside the canvas fails with an out-of-bounds diagnostic', () => {
+  const stderr = failure((d) => { d.types.find((t) => t.id === 'order_service').pos = [-400, -400]; });
+  assert.match(stderr, /layout\/component-out-of-bounds/);
+  assert.match(stderr, /"order_service" falls outside the viewBox/);
+  assert.match(stderr, /move type "order_service" right by 400px/);
+  assert.doesNotMatch(stderr, /shrink/, 'an automatic canvas grows around a moved type');
+});
+
+// A type taller than the authored canvas cannot shrink into it: class height
+// follows from members and the schema has no authored height. The repair must
+// offer the executable path — move inside and drop the authored viewBox.
+test('class: an over-tall type on a fixed canvas is told to unfix the canvas, not to shrink', () => {
+  const stderr = failure((d) => {
+    d.meta.viewBox = [640, 240];
+    const type = d.types.find((t) => t.id === 'order_service');
+    type.pos = [32, -20];
+    type.attributes = Array.from({ length: 15 }, (_, index) => ({ name: `field_${index}`, type: 'string' }));
+  });
+  assert.match(stderr, /layout\/component-out-of-bounds/);
+  assert.match(stderr, /move type "order_service" down by 20px, and remove meta\.viewBox so the canvas sizes itself around it/);
+  assert.doesNotMatch(stderr, /shrink/, 'a member-derived height cannot shrink');
+});
+
 test('class: unknown endpoints and self-relationships are rejected', () => {
   assert.match(failure((d) => { d.relationships[0].to = 'missing'; }), /unknown type "missing"/);
   assert.match(failure((d) => { d.relationships[0].to = d.relationships[0].from; }), /to itself/);
