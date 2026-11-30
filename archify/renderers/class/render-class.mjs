@@ -12,6 +12,7 @@ import {
   writeDiagram,
 } from '../shared/cli.mjs';
 import { throwDiagnosticProblems } from '../shared/diagnostics.mjs';
+import { outOfBoundsEntry } from '../shared/component-bounds.mjs';
 import {
   legendFootprint,
   measureLegend,
@@ -731,6 +732,36 @@ function validateClassDiagram() {
         { label: type.label, width: placed.width, requiredWidth: needed },
         ['Remove the authored width so the type sizes itself.', `Set width to at least ${needed}.`, 'Shorten the type title.']));
     }
+  }
+
+  // A type the canvas cannot hold is rendered clipped or missing with a clean
+  // receipt. Name it before the pairwise checks so the author fixes the
+  // placement instead of chasing an overlap that only follows from it.
+  // The legend is measured at the suggested canvas width, the same way the
+  // automatic canvas and the fixed-canvas placement limit measure it: the
+  // rendered font size decides how wide a label is and how many rows fit, and
+  // the widest label can widen the canvas itself. The content bottom is the
+  // lowest placed type, so a repaired canvas holds them all.
+  const classCanvas = {
+    viewBox,
+    fixed: Array.isArray(cd.meta?.viewBox),
+    margin: layout.margin,
+    contentBottom: contentBounds().maxY,
+    legendExtentAt: (width) => {
+      if (!legendEntries.length) return { band: 0, minWidth: 0 };
+      const footprint = legendFootprint(legendEntries, {
+        width: Math.max(1, width - layout.margin * 2),
+        fontSize: LEGEND_FONT_SIZE,
+      });
+      return {
+        band: layout.legendH + footprint.extraHeight,
+        minWidth: Math.ceil(footprint.minWidth + layout.margin * 2),
+      };
+    },
+  };
+  for (const type of types.values()) {
+    const entry = outOfBoundsEntry(type.id, 'type', 'class', 'typeId', type, classCanvas);
+    if (entry) fail(entry);
   }
 
   for (const type of types.values()) {
