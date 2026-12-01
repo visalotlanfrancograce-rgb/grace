@@ -6,6 +6,10 @@ All notable changes are documented here. Format loosely follows [Keep a Changelo
 
 > Development identity: `v3.3.4-dev.1`. Not a stable release.
 
+### Fixed
+
+- **Explainer feedback footer switch (#1482).** An Explainer draft's `@meta feedback_links=false` is accepted, as the schema README documents; the parser refused the argument, so a draft could not turn the footer off.
+
 ## [3.3.3] — 2026-11-30
 
 ### Added
