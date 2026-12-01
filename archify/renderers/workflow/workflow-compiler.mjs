@@ -185,8 +185,9 @@ function automaticStackGap(edge) {
   return Math.ceil(2 * Math.max(EDGE_LABEL_ASCENT + visibleStem, labelDescent + arrowheadLength + 2));
 }
 
-// Only an unpinned chain in a single lane and column has an unambiguous
-// vertical order. Leave branches and manual route geometry to the usual layout.
+// Only an auto-routed chain without bias or labelSegment pins has an
+// unambiguous vertical order. Leave branches and manual route geometry to the
+// usual layout.
 function singleColumnChain(workflow) {
   const { lanes, nodes, edges } = workflow;
   if (lanes.length !== 1 || nodes.length < 2 || edges.length !== nodes.length - 1
@@ -199,7 +200,7 @@ function singleColumnChain(workflow) {
   for (const edge of edges) {
     const { from, to, route = 'auto', fromSide = 'auto', toSide = 'auto' } = edge;
     if (route !== 'auto' || fromSide !== 'auto' || toSide !== 'auto'
-      || ['bias', 'labelDx', 'labelDy', 'labelSegment'].some(field => edge[field] !== undefined)
+      || ['bias', 'labelSegment'].some(field => edge[field] !== undefined)
       || !byId.has(from) || !byId.has(to) || next.has(from) || incoming.has(to)) return null;
     next.set(from, edge);
     incoming.add(to);
@@ -2516,10 +2517,10 @@ function clearStraightAutomaticPlan(edge) {
     other.role === 'main' && other.from === edge.to && other.to === edge.from
     && !pathCache.has(other)
   ))) return null;
-  // Relative label pins are not absolute, but they still participate in
-  // placed-label conflict evidence. Reserving a straight path for them first
-  // can change which edge owns the corridor and scramble supportedFixes.
-  if (edge.labelDx !== undefined || edge.labelDy !== undefined || edge.labelSegment !== undefined) {
+  // A labelSegment pin participates in placed-label conflict evidence, so
+  // reserving a straight path for it first can change which edge owns the
+  // corridor and scramble supportedFixes.
+  if (edge.labelSegment !== undefined) {
     return null;
   }
   const from = nodes.get(edge.from);
@@ -2566,15 +2567,13 @@ function validateReadablePinnedGeometry() {
   // Fix probes use the same reservation policy as public compilation. A
   // verified labelAt replacement retains causal label-pin evidence even when
   // deleting that pin lets automatic routing recreate its collision.
-  // Skip when any edge carries a relative/absolute label pin: straight-first
-  // would reorder corridors and scramble placed-label conflict evidence.
-  const hasLabelPins = workflow.edges.some((edge) => (
+  // Skip when an edge carries labelAt or labelSegment: straight-first would
+  // reorder corridors and scramble placed-label conflict evidence.
+  const hasLabelAtOrSegment = workflow.edges.some((edge) => (
     edge.labelAt !== undefined
-    || edge.labelDx !== undefined
-    || edge.labelDy !== undefined
     || edge.labelSegment !== undefined
   ));
-  if (!hasLabelPins) {
+  if (!hasLabelAtOrSegment) {
     for (const edge of workflow.edges) {
       if (!nodes.has(edge.from) || !nodes.has(edge.to)) continue;
       const plan = clearStraightAutomaticPlan(edge);
@@ -3197,14 +3196,28 @@ function validateWorkflow() {
   }
   problems.push(...cleanLabelRouteClearanceProblems({
     relations: authoredEdges,
-    labels: labelRects,
+    labels: labelRects.map((rect) => ({
+      // The rect remembers canonical edge order. The diagnostic has to name the authored edge.
+      ...rect,
+      relationIndex: sourceIndexes.edges.get(rect.relation) ?? rect.relationIndex,
+    })),
     endpointIds: new Set(nodes.keys()),
     pathFor,
     diagramType: 'workflow',
     relationCollection: 'edges',
     profile: workflow.meta?.quality_profile,
     profileIsAuthoritative: true,
+    showcaseOnly: workflow.schema_version !== 2,
   }));
+  if (workflow.schema_version === 2) {
+    const sceneObstacles = workflowSceneLabelObstacles();
+    for (const rect of labelRects) {
+      const obstacle = sceneObstacles.find((candidate) => rectsOverlap(rect, candidate));
+      if (!obstacle) continue;
+      const name = obstacle.id ? ` "${obstacle.id}"` : '';
+      problems.push(`Label "${rect.label}" overlaps ${obstacle.kind}${name} — adjust labelDx/labelDy/labelSegment or set labelAt.\n${suggestLabelObstacleFix(rect, rect.lx, rect.ly, obstacle, obstacle.kind, viewBox, sceneObstacles)}`);
+    }
+  }
 
   if (workflow.schema_version === 1) {
     if (viewBox[0] < layout.laneX + layout.laneW + 16) {
@@ -3642,9 +3655,20 @@ function routeMeetsHardRhythm(points) {
   return true;
 }
 
+// Routing measures the label without labelDx/labelDy. Those offsets move
+// only the rendered label, which final validation checks as drawn.
+function labelRoutingEdge(edge) {
+  if (!independentAutomaticRoute(edge)
+    || (edge.labelDx === undefined && edge.labelDy === undefined)) return edge;
+  const routingEdge = { ...edge };
+  delete routingEdge.labelDx;
+  delete routingEdge.labelDy;
+  return routingEdge;
+}
+
 function routeLabelClearsNodes(edge, points) {
   if (!edge.label || edge.labelAt) return true;
-  const [lx, ly] = workflowEdgeLabelPoint(edge, points);
+  const [lx, ly] = workflowEdgeLabelPoint(labelRoutingEdge(edge), points);
   const width = workflowLabelWidth(edge.label, edge);
   const rect = { x: lx - width / 2, y: ly - EDGE_LABEL_ASCENT, width, height: EDGE_LABEL_HEIGHT };
   // The comparison shrinks the rect by two pixels, so only nodes inside the
@@ -3662,7 +3686,7 @@ function routeLabelClearsNodes(edge, points) {
 
 function candidateLabelRect(edge, points) {
   if (!edge.label) return null;
-  const [lx, ly] = workflowEdgeLabelPoint(edge, points);
+  const [lx, ly] = workflowEdgeLabelPoint(labelRoutingEdge(edge), points);
   const width = workflowLabelWidth(edge.label, edge);
   return { x: lx - width / 2, y: ly - EDGE_LABEL_ASCENT, width, height: EDGE_LABEL_HEIGHT };
 }
@@ -4067,7 +4091,7 @@ function automaticForwardReversePx(edge, points) {
 const laterArrivalCache = new Map();
 function laterArrivalBlockCount(edge, points) {
   if (!independentAutomaticRoute(edge)
-    || ['labelDx', 'labelDy', 'labelSegment'].some(field => edge[field] !== undefined)) return 0;
+    || edge.labelSegment !== undefined) return 0;
   const from = nodes.get(edge.from), to = nodes.get(edge.to);
   if (from.col !== to.col || to.cy >= from.cy) return 0;
   let cached = laterArrivalCache.get(edge);
@@ -4075,7 +4099,7 @@ function laterArrivalBlockCount(edge, points) {
     const arrivals = [];
     const eligible = workflow.edges.filter(incoming => {
       if (incoming === edge || pathCache.has(incoming) || !independentAutomaticRoute(incoming)
-        || ['labelDx', 'labelDy', 'labelSegment'].some(field => incoming[field] !== undefined)) return false;
+        || incoming.labelSegment !== undefined) return false;
       const source = nodes.get(incoming.from), target = nodes.get(incoming.to);
       return source && target && target.col === from.col && source.col !== target.col
         && target.cy > to.cy && target.cy < from.cy;
@@ -4739,7 +4763,7 @@ function automaticPortCandidates(edge, node, side, preferred, counterpart) {
 
 function automaticEndpointRepairs(edge, selected, from, to, naturalFromSide, naturalToSide, narrowSlots = false) {
   if (!independentAutomaticRoute(edge)
-    || ['labelDx', 'labelDy', 'labelSegment', 'bias'].some(field => edge[field] !== undefined)
+    || ['labelSegment', 'bias'].some(field => edge[field] !== undefined)
     || selected.cost.properCrossingCount !== 0
     || (!selected.cost.sharedCorridorPx && !selected.cost.unrelatedBendContactCount)
     || selected.points.length < 3) return [];
@@ -4865,11 +4889,12 @@ function readableInternalDetourPlans(edge, selected, from, to, naturalFromSide, 
 }
 
 // Fixed offset tracks can miss a free corridor around several occupied rows.
-// Search only after the cheaper automatic plans still collide; pins retain
-// their existing paths. Four side pairs and explicit grid budgets bound work.
+// Search only after the cheaper automatic plans still collide; explicit route
+// pins, labelAt, labelSegment and bias keep their existing paths. Four side
+// pairs and explicit grid budgets bound work.
 function readableFreeSpacePlans(edge, selected, from, to, naturalFromSide, naturalToSide) {
   if (!independentAutomaticRoute(edge) || from.lane === to.lane
-    || ['labelDx', 'labelDy', 'labelSegment', 'bias'].some(field => edge[field] !== undefined)
+    || ['labelSegment', 'bias'].some(field => edge[field] !== undefined)
     || (!selected.cost.sharedCorridorPx && !selected.cost.properCrossingCount
       && !selected.cost.unrelatedBendContactCount)) return [];
   const obstacles = [];
@@ -5297,7 +5322,8 @@ function readableControlledRoute(edge, from, to) {
   };
 }
 
-// Registering a routed path also publishes it (and its label box) to the grid.
+// Registering a routed path also publishes it and the routing-measured label
+// box to the grid.
 let obstacleSequence = 0;
 function registerRouted(edge, routed) {
   pathCache.set(edge, routed);
@@ -5315,8 +5341,11 @@ function registerRouted(edge, routed) {
   const index = edgeIndexByEdge.get(edge);
   const label = index === undefined ? null : labelRectFor(edge, index);
   if (label) {
-    obstacleGrid.insert(rectToBounds(label), { kind: 'label', edge, rect: label, sequence });
-    rightmostRoutedEdge = Math.max(rightmostRoutedEdge, label.x + label.width);
+    // Publish the offset-free box that routing measured. The rendered label
+    // keeps labelDx/labelDy, and validation compares that one.
+    const published = candidateLabelRect(edge, routed.points);
+    obstacleGrid.insert(rectToBounds(published), { kind: 'label', edge, rect: published, sequence });
+    rightmostRoutedEdge = Math.max(rightmostRoutedEdge, published.x + published.width);
   }
   return routed;
 }

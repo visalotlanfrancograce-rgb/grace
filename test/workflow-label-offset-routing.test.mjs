@@ -1,0 +1,355 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { compileWorkflow } from '../archify/renderers/workflow/workflow-compiler.mjs';
+
+function issueWorkflow(offset = {}) {
+  return {
+    schema_version: 2,
+    diagram_type: 'workflow',
+    meta: { title: 'Label offset side effect', output: 'label-offset.html' },
+    lanes: [
+      { id: 'req', label: 'Requests' },
+      { id: 'svc', label: 'Services' },
+    ],
+    nodes: [
+      { id: 'req0', lane: 'req', col: 0, type: 'external', label: 'Client' },
+      { id: 'req1', lane: 'req', col: 1, type: 'backend', label: 'Gateway' },
+      { id: 'req2', lane: 'req', col: 2, type: 'backend', label: 'Auth' },
+      { id: 'svc2', lane: 'svc', col: 2, type: 'backend', label: 'Stock' },
+      { id: 'svc3', lane: 'svc', col: 3, type: 'backend', label: 'Payments' },
+    ],
+    edges: [
+      { id: 'req0-req1', from: 'req0', to: 'req1', label: 'next' },
+      { id: 'req1-req2', from: 'req1', to: 'req2', label: 'next' },
+      { id: 'req0-req2', from: 'req0', to: 'req2', label: 'skip' },
+      { id: 'req2-svc2', from: 'req2', to: 'svc2', label: 'check' },
+      { id: 'svc2-svc3', from: 'svc2', to: 'svc3', label: 'next', ...offset },
+    ],
+  };
+}
+
+function stackWorkflow(qualityProfile, offset = {}) {
+  return {
+    schema_version: 2,
+    diagram_type: 'workflow',
+    meta: { title: 'Release gates', output: 'release.html', quality_profile: qualityProfile },
+    lanes: [{ id: 'release', label: 'Release pipeline' }],
+    groups: [],
+    nodes: ['a', 'b', 'c', 'd', 'e', 'f'].map((id, index) => ({
+      id, type: 'backend', lane: 'release', col: 0, label: `Stage ${index + 1}`,
+    })),
+    edges: [
+      { id: 'ab', from: 'a', to: 'b', label: 'Review requested', ...offset },
+      { id: 'bc', from: 'b', to: 'c', variant: 'emphasis', label: 'Approved' },
+      { id: 'cd', from: 'c', to: 'd', variant: 'dashed', label: 'Signed' },
+      { id: 'de', from: 'd', to: 'e', width: 4 },
+      { id: 'ef', from: 'e', to: 'f', variant: 'security', width: 3, label: 'Protected' },
+    ],
+  };
+}
+
+function diagnosticsOf(result) {
+  return result.diagnostics ?? result.receipt?.diagnostics ?? [];
+}
+
+function pointsById(result) {
+  return Object.fromEntries(result.receipt.edges.map(edge => [edge.id, edge.points]));
+}
+
+function gapsOf(result) {
+  const nodes = new Map(result.receipt.nodes.map(node => [node.id, node]));
+  return result.receipt.edges.map(edge => {
+    const from = nodes.get(edge.from);
+    const to = nodes.get(edge.to);
+    return to.y - (from.y + from.height);
+  });
+}
+
+function assertPlanMatches(plain, shifted) {
+  assert.equal(plain.ok, true, JSON.stringify(plain.diagnostics));
+  assert.equal(shifted.ok, true, JSON.stringify(shifted.diagnostics ?? shifted.receipt?.diagnostics));
+  assert.deepEqual(shifted.receipt.nodes, plain.receipt.nodes);
+  assert.deepEqual(shifted.receipt.viewBox, plain.receipt.viewBox);
+  assert.deepEqual(pointsById(shifted), pointsById(plain));
+}
+
+function assertRoutesMatch(plain, shifted) {
+  assert.ok(shifted.receipt?.nodes, JSON.stringify(diagnosticsOf(shifted)));
+  assert.deepEqual(shifted.receipt.nodes, plain.receipt.nodes);
+  assert.deepEqual(pointsById(shifted), pointsById(plain));
+}
+
+function assertOnlyTargetLabelMoves(plain, shifted, dx, dy) {
+  const plainLabels = new Map(plain.receipt.labels.map(label => [label.edge, label]));
+  const shiftedLabels = new Map(shifted.receipt.labels.map(label => [label.edge, label]));
+  assert.deepEqual([...shiftedLabels.keys()], [...plainLabels.keys()]);
+  for (const [id, label] of plainLabels) {
+    const next = shiftedLabels.get(id);
+    if (id !== 'svc2-svc3') {
+      assert.deepEqual(next, label);
+      continue;
+    }
+    assert.equal(next.x, label.x + dx);
+    assert.equal(next.y, label.y + dy);
+    assert.equal(next.label, label.label);
+    assert.equal(next.width, label.width);
+    assert.equal(next.height, label.height);
+    assert.equal(next.edge, label.edge);
+  }
+}
+
+for (const [title, offset, dx, dy] of [
+  ['labelDy moves only that edge label', { labelDy: 4 }, 0, 4],
+  ['labelDx moves only that edge label', { labelDx: 4 }, 4, 0],
+]) {
+  test(`a ${title} on an automatic workflow`, () => {
+    for (const qualityProfile of ['standard', 'showcase']) {
+      const plain = compileWorkflow({ workflow: issueWorkflow(), qualityProfile });
+      const shifted = compileWorkflow({ workflow: issueWorkflow(offset), qualityProfile });
+      assertPlanMatches(plain, shifted);
+      assertOnlyTargetLabelMoves(plain, shifted, dx, dy);
+    }
+  });
+}
+
+test('an explicit zero labelDy matches the same edge with the field omitted', () => {
+  for (const qualityProfile of ['standard', 'showcase']) {
+    const plain = compileWorkflow({ workflow: issueWorkflow(), qualityProfile });
+    const shifted = compileWorkflow({ workflow: issueWorkflow({ labelDy: 0 }), qualityProfile });
+    assertPlanMatches(plain, shifted);
+    assert.deepEqual(shifted.receipt.labels, plain.receipt.labels);
+  }
+});
+
+test('an automatic vertical stack keeps its gaps when one edge carries a label offset', () => {
+  for (const qualityProfile of ['standard', 'showcase']) {
+    const plain = compileWorkflow({ workflow: stackWorkflow(qualityProfile), qualityProfile });
+    assert.equal(plain.ok, true, JSON.stringify(plain.diagnostics));
+    for (const offset of [{ labelDy: 4 }, { labelDy: 0 }, { labelDx: 0 }, { labelDx: 4 }]) {
+      const shifted = compileWorkflow({
+        workflow: stackWorkflow(qualityProfile, offset),
+        qualityProfile,
+      });
+      const diagnostics = diagnosticsOf(shifted);
+      assert.deepEqual(
+        diagnostics.filter(diagnostic => diagnostic.code === 'workflow/node-overlap'),
+        [],
+        JSON.stringify(diagnostics),
+      );
+      assertRoutesMatch(plain, shifted);
+      if (!shifted.ok) {
+        assert.ok(
+          diagnostics.some(diagnostic => /label/i.test(`${diagnostic.code}\n${diagnostic.message}`)),
+          JSON.stringify(diagnostics),
+        );
+      }
+    }
+
+    // Authored vertical offsets use the source-relative anchor. Half the
+    // straight gap plus 10 places that anchor at the corridor center.
+    const [start, end] = plain.receipt.edges.find(edge => edge.id === 'ab').points;
+    const labelDy = (end[1] - start[1]) / 2 + 10;
+    const clear = compileWorkflow({
+      workflow: stackWorkflow(qualityProfile, { labelDy }),
+      qualityProfile,
+    });
+    assert.equal(clear.ok, true, JSON.stringify(clear.diagnostics));
+    assert.deepEqual(clear.receipt.nodes, plain.receipt.nodes);
+    assert.deepEqual(pointsById(clear), pointsById(plain));
+    assert.deepEqual(gapsOf(clear), gapsOf(plain));
+  }
+});
+
+test('a label offset that lands on a node keeps the automatic route and fails clearance', () => {
+  for (const qualityProfile of ['standard', 'showcase']) {
+    const plain = compileWorkflow({ workflow: issueWorkflow(), qualityProfile });
+    const shifted = compileWorkflow({
+      workflow: issueWorkflow({ labelDx: -30 }),
+      qualityProfile,
+    });
+    assert.equal(plain.ok, true, JSON.stringify(diagnosticsOf(plain)));
+    assert.equal(shifted.ok, false, JSON.stringify(diagnosticsOf(shifted)));
+    assertRoutesMatch(plain, shifted);
+    const diagnostics = diagnosticsOf(shifted);
+    assert.equal(diagnostics.some(diagnostic => diagnostic.code === 'workflow/node-overlap'), false);
+    assert.ok(
+      diagnostics.some(diagnostic => /label/i.test(`${diagnostic.code}\n${diagnostic.message}`)),
+      JSON.stringify(diagnostics),
+    );
+  }
+});
+
+function platformWorkflow(offset = {}, edgeId = null) {
+  const edges = [
+    ['req0', 'req1'], ['req1', 'req2'], ['req2', 'req3'], ['req3', 'req4'], ['req4', 'req5'],
+    ['svc0', 'svc1'], ['svc1', 'svc2'], ['svc2', 'svc3'], ['svc3', 'svc4'], ['svc4', 'svc5'],
+    ['data0', 'data1'], ['data1', 'data2'], ['data2', 'data3'], ['data3', 'data4'], ['data4', 'data5'],
+    ['req2', 'svc2'], ['svc0', 'data1'], ['svc3', 'data2'], ['data3', 'svc4'], ['req0', 'req2'],
+    ['svc1', 'svc3'], ['req4', 'req3'], ['req1', 'svc0'], ['svc2', 'req3'], ['svc5', 'data5'],
+  ].map(([from, to], index) => ({ id: `${from}-${to}-${index}`, from, to, label: 'next' }));
+  if (edgeId) Object.assign(edges.find(edge => edge.id === edgeId), offset);
+  else if (Object.keys(offset).length) {
+    for (const edge of edges) Object.assign(edge, offset);
+  }
+  return {
+    schema_version: 2,
+    diagram_type: 'workflow',
+    meta: { title: 'Order platform', output: 'platform.html' },
+    lanes: [
+      { id: 'req', label: 'Requests' },
+      { id: 'svc', label: 'Services' },
+      { id: 'data', label: 'Data' },
+    ],
+    nodes: ['req', 'svc', 'data'].flatMap(lane => [0, 1, 2, 3, 4, 5].map(col => ({
+      id: lane + col, lane, col, type: 'backend', label: lane + col, sublabel: `${lane} step`,
+    }))),
+    edges,
+  };
+}
+
+// One edge per distinct label-anchor path, not all 25. No labelAt or
+// labelSegment is present here, so each edge is measured independently.
+// The anchor kind (vertical source-relative, horizontal midpoint, multi-bend,
+// return) and the corridor are what differ.
+// svc1-svc2-6 and req2-svc2-15 are the two edges whose offset used to reroute others.
+const PLATFORM_OFFSET_EDGES = [
+  'svc2-svc3-7',
+  'svc1-svc2-6',
+  'req2-svc2-15',
+  'svc5-data5-24',
+  'svc3-data2-17',
+  'svc1-svc3-20',
+  'req4-req3-21',
+];
+
+function twoRowWorkflow(offset = {}) {
+  return {
+    schema_version: 2,
+    diagram_type: 'workflow',
+    meta: { title: 'Shifted label on another arrow', output: 'shifted-route.html' },
+    lanes: [
+      { id: 'upper', label: 'Upper' },
+      { id: 'lower', label: 'Lower' },
+    ],
+    nodes: [
+      { id: 'u0', lane: 'upper', col: 0, type: 'backend', label: 'U0' },
+      { id: 'u1', lane: 'upper', col: 1, type: 'backend', label: 'U1' },
+      { id: 'l0', lane: 'lower', col: 0, type: 'backend', label: 'L0' },
+      { id: 'l1', lane: 'lower', col: 1, type: 'backend', label: 'L1' },
+    ],
+    edges: [
+      { id: 'upper', from: 'u0', to: 'u1', label: 'next', ...offset },
+      { id: 'lower', from: 'l0', to: 'l1' },
+    ],
+  };
+}
+
+function headingWorkflow(offset = {}) {
+  return {
+    schema_version: 2,
+    diagram_type: 'workflow',
+    meta: { title: 'Shifted label on a lane heading', output: 'shifted-heading.html' },
+    lanes: [{ id: 'care', label: 'Order processing and customer care' }],
+    nodes: [
+      { id: 'a', lane: 'care', col: 0, type: 'backend', label: 'A' },
+      { id: 'b', lane: 'care', col: 1, type: 'backend', label: 'B' },
+    ],
+    edges: [{ id: 'ab', from: 'a', to: 'b', label: 'next', ...offset }],
+  };
+}
+
+function assertSpacingHeld(plain, shifted) {
+  assert.ok(shifted.receipt?.nodes, JSON.stringify(diagnosticsOf(shifted)));
+  assert.deepEqual(shifted.receipt.nodes, plain.receipt.nodes);
+  assert.deepEqual(pointsById(shifted), pointsById(plain));
+  assert.deepEqual(gapsOf(shifted), gapsOf(plain));
+}
+
+test('a standard offset that covers another arrow keeps the routes and fails clearance', () => {
+  const plain = compileWorkflow({ workflow: twoRowWorkflow(), qualityProfile: 'standard' });
+  const shifted = compileWorkflow({
+    workflow: twoRowWorkflow({ labelDy: 138 }),
+    qualityProfile: 'standard',
+  });
+  assert.equal(plain.ok, true, JSON.stringify(diagnosticsOf(plain)));
+  assert.equal(shifted.ok, false, JSON.stringify(diagnosticsOf(shifted)));
+  assertSpacingHeld(plain, shifted);
+  const diagnostics = diagnosticsOf(shifted);
+  assert.equal(diagnostics.some(diagnostic => diagnostic.code === 'workflow/node-overlap'), false);
+  assert.ok(
+    diagnostics.some(diagnostic => diagnostic.message.includes('[composition/label-route-clearance]')
+      && diagnostic.message.includes('standard workflow')),
+    JSON.stringify(diagnostics),
+  );
+});
+
+test('a showcase offset that covers a lane heading keeps the route and fails clearance', () => {
+  const plain = compileWorkflow({ workflow: headingWorkflow(), qualityProfile: 'showcase' });
+  const shifted = compileWorkflow({
+    workflow: headingWorkflow({ labelDy: -35 }),
+    qualityProfile: 'showcase',
+  });
+  assert.equal(plain.ok, true, JSON.stringify(diagnosticsOf(plain)));
+  assert.equal(shifted.ok, false, JSON.stringify(diagnosticsOf(shifted)));
+  assertSpacingHeld(plain, shifted);
+  const diagnostics = diagnosticsOf(shifted);
+  assert.equal(diagnostics.some(diagnostic => diagnostic.code === 'workflow/node-overlap'), false);
+  assert.ok(
+    diagnostics.some(diagnostic => /lane-header/.test(`${diagnostic.code}\n${diagnostic.message}`)),
+    JSON.stringify(diagnostics),
+  );
+});
+
+function legacyTwoRowWorkflow(labelAt) {
+  return {
+    schema_version: 1,
+    diagram_type: 'workflow',
+    meta: { title: 'Legacy label on a route', output: 'legacy.html', viewBox: [700, 400] },
+    lanes: [
+      { id: 'first', label: 'First' },
+      { id: 'second', label: 'Second' },
+    ],
+    nodes: [
+      { id: 'a0', lane: 'first', col: 0, type: 'backend', label: 'A0' },
+      { id: 'a1', lane: 'first', col: 2, type: 'backend', label: 'A1' },
+      { id: 'b0', lane: 'second', col: 0, type: 'backend', label: 'B0' },
+      { id: 'b1', lane: 'second', col: 2, type: 'backend', label: 'B1' },
+    ],
+    edges: [
+      { id: 'top', from: 'a0', to: 'a1', label: 'next', ...(labelAt ? { labelAt } : {}) },
+      { id: 'bottom', from: 'b0', to: 'b1' },
+    ],
+  };
+}
+
+test('a standard v1 labelAt on another arrow stays accepted and keeps the routes', () => {
+  const plain = compileWorkflow({ workflow: legacyTwoRowWorkflow(), qualityProfile: 'standard' });
+  assert.equal(plain.ok, true, JSON.stringify(diagnosticsOf(plain)));
+  const bottom = plain.receipt.edges.find(edge => edge.id === 'bottom').points[0];
+  const top = plain.receipt.edges.find(edge => edge.id === 'top').points;
+  const labelAt = [Math.round((top[0][0] + top.at(-1)[0]) / 2 + 20), Math.round(bottom[1])];
+  const pinned = compileWorkflow({
+    workflow: legacyTwoRowWorkflow(labelAt),
+    qualityProfile: 'standard',
+  });
+  assert.equal(pinned.ok, true, JSON.stringify(diagnosticsOf(pinned)));
+  assertSpacingHeld(plain, pinned);
+  const placed = pinned.receipt.labels.find(label => label.edge === 'top');
+  assert.deepEqual([placed.x, placed.y], labelAt);
+});
+
+test('label offsets on the order platform keep every automatic route', () => {
+  const plain = compileWorkflow({ workflow: platformWorkflow(), qualityProfile: 'showcase' });
+  assert.equal(plain.ok, true, JSON.stringify(diagnosticsOf(plain)));
+  for (const offset of [{ labelDy: 4 }, { labelDy: 0 }, { labelDx: 4 }]) {
+    const all = compileWorkflow({ workflow: platformWorkflow(offset), qualityProfile: 'showcase' });
+    assertRoutesMatch(plain, all);
+    for (const edgeId of PLATFORM_OFFSET_EDGES) {
+      const one = compileWorkflow({
+        workflow: platformWorkflow(offset, edgeId),
+        qualityProfile: 'showcase',
+      });
+      assertRoutesMatch(plain, one);
+    }
+  }
+});
